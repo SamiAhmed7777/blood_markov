@@ -1,0 +1,246 @@
+namespace blood_markov
+
+// N-gram Markov chain over whitespace-separated tokens, with a text
+// serialization format so chains ship as data files.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadHeader
+    BadOrder
+    BadLine { at: u64 }
+    BadWeight { at: u64 }
+}
+
+pub struct Transition {
+    token: str
+    weight: u64
+}
+
+pub struct Chain {
+    order: u64
+    table: Map<str, Vec<Transition>>
+}
+
+pub fn Chain.new(order: u64) -> Chain {
+    Chain { order: order, table: Map.new<str, Vec<Transition>>() }
+}
+
+pub fn order(c: Chain) -> u64 {
+    c.order
+}
+
+pub fn state_count(c: Chain) -> u64 {
+    c.table.len()
+}
+
+// ---------------------------------------------------------------- build
+
+// State = the last `order` tokens joined by a single space. A corpus with
+// fewer than order+1 tokens yields an empty chain.
+pub fn build(corpus: str, order: u64) -> Chain {
+    let ord = if order < 1u64 { 1u64 } else { order }
+    let tokens = std.text.split_whitespace(corpus)
+    let table: Map<str, Vec<Transition>> = Map.new()
+    let n = tokens.len()
+    if n <= ord { return Chain { order: ord, table: table } }
+    for i in 0..n - ord {
+        let key: str = ""
+        for j in 0..ord {
+            if j > 0u64 { key.push(" ") }
+            key.push(tokens[i + j])
+        }
+        let next = tokens[i + ord]
+        let cur = table.get_cloned_str(key) ?? Vec.new<Transition>()
+        let found: bool = false
+        for k in 0..cur.len() {
+            if cur[k].token == next {
+                cur[k].weight += 1u64
+                found = true
+            }
+        }
+        if !found {
+            cur.push(move Transition { token: next.clone(), weight: 1u64 })
+        }
+        table.insert(move key, move cur)
+    }
+    Chain { order: ord, table: table }
+}
+
+// ---------------------------------------------------------------- inspect
+
+pub fn transition_weight(c: Chain, state: str, token: str) -> u64 {
+    let states = c.table.get_cloned_str(state) ?? Vec.new<Transition>()
+    for k in 0..states.len() {
+        if states[k].token == token { return states[k].weight }
+    }
+    0u64
+}
+
+pub fn state_weight(c: Chain, state: str) -> u64 {
+    let states = c.table.get_cloned_str(state) ?? Vec.new<Transition>()
+    let total: u64 = 0
+    for k in 0..states.len() {
+        total += states[k].weight
+    }
+    total
+}
+
+// States by total outgoing weight, descending; ties keep insertion order.
+pub fn top_states(c: Chain, n: u64) -> Vec<str> {
+    let keys = c.table.keys()
+    let result = Vec.new<str>()
+    let used: Set<str> = Set.new()
+    let limit = if n > keys.len() { keys.len() } else { n }
+    loop (round: u64 = 0) {
+        if result.len() >= limit { break }
+        let best: str = ""
+        let best_w: u64 = 0
+        let have: bool = false
+        for k in 0..keys.len() {
+            if !used.contains(keys[k]) {
+                let w = state_weight(c, keys[k])
+                if !have || w > best_w {
+                    best = keys[k].clone()
+                    best_w = w
+                    have = true
+                }
+            }
+        }
+        if !have { break }
+        used.insert(best.clone())
+        result.push(move best)
+        continue(round + 1)
+    }
+    result
+}
+
+// ---------------------------------------------------------------- generate
+
+// Up to max_len tokens (state tokens included). Deterministic for a given
+// seed: the same chain and seed always produce the same text.
+pub fn generate(c: Chain, max_len: u64, seed: u64) -> str {
+    let out: str = ""
+    if max_len == 0u64 || c.table.len() == 0 { return out }
+    let rng = std.rand.seeded(seed)
+    let keys = c.table.keys()
+    let start_key = keys[rng.below(keys.len())].clone()
+    let start_tokens = std.text.split_whitespace(start_key)
+    let count: u64 = 0
+    for j in 0..start_tokens.len() {
+        if count >= max_len { break }
+        if count > 0u64 { out.push(" ") }
+        out.push(start_tokens[j])
+        count += 1
+    }
+    let current = start_key.clone()
+    loop (step: u64 = 0) {
+        if count >= max_len { break }
+        let states = c.table.get_cloned_str(current) ?? Vec.new<Transition>()
+        if states.len() == 0 { break }
+        let total: u64 = 0
+        for k in 0..states.len() { total += states[k].weight }
+        if total == 0u64 { break }
+        let r = rng.below(total)
+        let acc: u64 = 0
+        let chosen: str = ""
+        let picked: bool = false
+        for k in 0..states.len() {
+            acc += states[k].weight
+            if !picked && r < acc {
+                chosen = states[k].token.clone()
+                picked = true
+            }
+        }
+        if !picked { break }
+        out.push(" ")
+        out.push(chosen)
+        count += 1
+        if c.order == 1u64 {
+            current = chosen.clone()
+        } else {
+            let cur_tokens = std.text.split_whitespace(current)
+            let nk: str = ""
+            for j in 1..cur_tokens.len() {
+                if j > 1u64 { nk.push(" ") }
+                nk.push(cur_tokens[j])
+            }
+            nk.push(" ")
+            nk.push(chosen)
+            current = nk
+        }
+        continue(step + 1)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- serialization
+
+// Text format:
+//   blood_markov 1
+//   order <n>
+//   <state>\t<token>\t<weight>
+// Tokens never contain whitespace, so tabs separate fields without escaping.
+pub fn serialize(c: Chain) -> str {
+    let out: str = "blood_markov 1\norder "
+    std.text.push_u64(mut out, c.order)
+    out.push("\n")
+    let keys = c.table.keys()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let states = c.table.get_cloned_str(key) ?? Vec.new<Transition>()
+        for j in 0..states.len() {
+            out.push(key)
+            out.push("\t")
+            out.push(states[j].token)
+            out.push("\t")
+            std.text.push_u64(mut out, states[j].weight)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+pub fn deserialize(s: str) -> Chain fails { Error } {
+    let lines = s.lines()
+    if lines.len() < 2 { fail Error.BadHeader }
+    if lines[0] != "blood_markov 1" { fail Error.BadHeader }
+    if !lines[1].starts_with("order ") { fail Error.BadOrder }
+    let l1 = lines[1]
+    let .Some(ord) = parse_u64_opt(l1[6..l1.len()]) else { fail Error.BadOrder }
+    if ord < 1u64 { fail Error.BadOrder }
+    let table: Map<str, Vec<Transition>> = Map.new()
+    for i in 2..lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() != 3 { fail Error.BadLine { at: i } }
+        let key = parts[0]
+        let token = parts[1]
+        if key.len() == 0 || token.len() == 0 { fail Error.BadLine { at: i } }
+        if std.text.split_whitespace(key).len() != ord { fail Error.BadLine { at: i } }
+        let .Some(w) = parse_u64_opt(parts[2]) else { fail Error.BadWeight { at: i } }
+        if w == 0u64 { fail Error.BadWeight { at: i } }
+        let cur = table.get_cloned_str(key) ?? Vec.new<Transition>()
+        let found: bool = false
+        for k in 0..cur.len() {
+            if cur[k].token == token {
+                cur[k].weight += w
+                found = true
+            }
+        }
+        if !found {
+            cur.push(move Transition { token: token.clone(), weight: w })
+        }
+        table.insert(key.clone(), move cur)
+    }
+    Chain { order: ord, table: table }
+}
